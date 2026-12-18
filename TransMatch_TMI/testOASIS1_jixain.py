@@ -1,0 +1,275 @@
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
+import numpy as np
+np.bool = bool 
+
+# python imports
+import os
+import glob
+import sys
+import argparse
+import re
+import time 
+
+# external imports
+import torch
+import SimpleITK as sitk
+
+# internal imports
+from write_excel import *
+from utils import losses
+# 🌟 载入计算 HD95 距离的库
+from metrics import mutil_hd95 as hd95
+
+# 载入纯粹的基线 TransMatch 与 STN
+from Models.TransMatch import TransMatch
+from Models.STN import SpatialTransformer
+
+# ==========================================
+# 🌟 安全写入辅助函数（防范 FileNotFoundError）
+# ==========================================
+def safe_write_excel_append(path, value, sheet_name="sheet1"):
+    dir_name = os.path.dirname(path)
+    if dir_name and not os.path.exists(dir_name):
+        os.makedirs(dir_name, exist_ok=True)
+        
+    if not os.path.exists(path):
+        write_excel_xls(path, sheet_name, value)
+    else:
+        write_excel_xls_append(path, value)
+
+# ==========================================
+# 🌟 指标评测函数
+# ==========================================
+def compute_label_dice(gt, pred):
+    cls_lst = [1, 2, 3]   # 1 脑脊液  2脑灰质  3脑白质   
+    dice_lst = []
+    for cls in cls_lst:
+        dice = losses.DSC(gt == cls, pred == cls)
+        dice_lst.append(dice)
+    return dice_lst
+
+def Dice(vol1, vol2, labels=None, nargout=1):
+    if labels is None:
+        labels = np.unique(np.concatenate((vol1, vol2)))
+        labels = np.delete(labels, np.where(labels == 0))  # remove background
+
+    if len(labels) == 0:
+        return 0.0
+        
+    dicem = np.zeros(len(labels))
+    for idx, lab in enumerate(labels):
+        vol1l = vol1 == lab
+        vol2l = vol2 == lab
+        top = 2 * np.sum(np.logical_and(vol1l, vol2l))
+        bottom = np.sum(vol1l) + np.sum(vol2l)
+        bottom = np.maximum(bottom, np.finfo(float).eps)  # add epsilon.
+        dicem[idx] = top / bottom
+
+    if nargout == 1:
+        return dicem
+    else:
+        return (dicem, labels)
+
+def NJD(flow):
+    D_y = (flow[:, 1:, :-1, :-1, :] - flow[:, :-1, :-1, :-1, :])
+    D_x = (flow[:, :-1, 1:, :-1, :] - flow[:, :-1, :-1, :-1, :])
+    D_z = (flow[:, :-1, :-1, 1:, :] - flow[:, :-1, :-1, :-1, :])
+    D1 = (D_x[..., 0] + 1) * ((D_y[..., 1] + 1) * (D_z[..., 2] + 1) - D_z[..., 1] * D_y[..., 2])
+    D2 = (D_x[..., 1]) * (D_y[..., 0] * (D_z[..., 2] + 1) - D_y[..., 2] * D_x[..., 0])
+    D3 = (D_x[..., 2]) * (D_y[..., 0] * D_z[..., 1] - (D_y[..., 1] + 1) * D_z[..., 0])
+    D = D1 - D2 + D3
+    a = np.minimum(D, 0)
+    b = len(a.nonzero()[0]) 
+    return b / (1 * 160 * 192 * 160)
+
+def make_dirs(test_result_dir):
+    if not os.path.exists(test_result_dir):
+        os.makedirs(test_result_dir)
+
+def test(get_models, args):
+    make_dirs(args.test_result)
+    device = torch.device('cuda:{}'.format(args.gpu) if torch.cuda.is_available() else 'cpu')
+    
+    # 🌟 1. 精准对齐截图：加载 OASIS1 标杆固定模板图像及标签
+    fixed_path = os.path.join(args.data_dir, "OAS1_0001_MR1_mpr_n4_anon_111_t88_masked_gfc.nii.gz")
+    fixed_seg_path = os.path.join(args.data_dir, "OAS1_0001_MR1_mpr_n4_anon_111_t88_masked_gfc_fseg.nii.gz")
+    
+    print("Loading OASIS1 Fixed Template Image: ", fixed_path)
+    print("Loading OASIS1 Fixed Template Label: ", fixed_seg_path)
+
+    if not os.path.exists(fixed_path):
+        raise FileNotFoundError(f"未找到固定模板图像: {fixed_path}")
+    if not os.path.exists(fixed_seg_path):
+        raise FileNotFoundError(f"未找到固定模板标签: {fixed_seg_path}")
+
+    f_img = sitk.ReadImage(fixed_path)
+    input_fixed = sitk.GetArrayFromImage(f_img)[np.newaxis, np.newaxis, ...]
+    input_fixed = torch.from_numpy(input_fixed).to(device).float()
+    
+    f_seg = sitk.ReadImage(fixed_seg_path)
+    fixed_label = sitk.GetArrayFromImage(f_seg)[np.newaxis, np.newaxis, ...]
+    fixed_label = torch.from_numpy(fixed_label).to(device).float()
+    fixed_label_np = fixed_label.cpu().numpy()
+
+    # 🌟 2. 读取 /dcydata/data/OASIS1/test/image 目录下的所有 Moving 测试影像
+    image_dir = os.path.join(args.data_dir, "image")
+    label_dir = os.path.join(args.data_dir, "label")
+
+    test_file_lst = glob.glob(os.path.join(image_dir, "*.nii.gz"))
+    test_file_lst = sorted(test_file_lst)
+    print("The number of test moving data: ", len(test_file_lst))
+
+    if len(test_file_lst) == 0:
+        raise FileNotFoundError(f"目录 {image_dir} 下未查找到任何 .nii.gz 测试文件！")
+
+    model_num = len(get_models)
+    sorted_models = sorted(get_models, key=lambda x: int(re.search(r'/(\d+)\.pth$', x).group(1)) if re.search(r'/(\d+)\.pth$', x) else 0)
+    
+    for a in range(0, model_num):
+        current_model = sorted_models[a]
+        print('\n' + '='*50)
+        print('current model and i: ', current_model)
+        print('='*50)
+        
+        # 实例化纯粹的基线模型 TransMatch
+        model = TransMatch(args).to(device)
+        model.load_state_dict(torch.load(current_model, map_location=device), strict=False)
+        model.eval()
+        
+        STN_img = SpatialTransformer(mode='bilinear').to(device)
+        STN_img.eval()
+        
+        STN_label = SpatialTransformer(mode='nearest').to(device)
+        STN_label.eval()
+        
+        # 统计池
+        DSC_all, csf, gm, wm = [], [], [], []
+        ASSD_all, assd_csf, assd_gm, assd_wm = [], [], [], []
+        HD95_all, hd_csf, hd_gm, hd_wm = [], [], [], []
+        jacob, Runtime_result = [], []
+        
+        for file in test_file_lst:
+            name = os.path.basename(file)  # 例: OAS1_0003_MR1_mpr_n4_anon_111_t88_masked_gfc.nii.gz
+            input_moving = sitk.GetArrayFromImage(sitk.ReadImage(file))[np.newaxis, np.newaxis, ...]
+            input_moving = torch.from_numpy(input_moving).to(device).float()
+            
+            # 🌟 3. 在 test/label 目录下对齐对应的 _fseg.nii.gz 标签
+            expected_label_name = name.replace('.nii.gz', '_fseg.nii.gz')
+            label_file = os.path.join(label_dir, expected_label_name)
+
+            if not os.path.exists(label_file):
+                sub_id = name[:9]  # "OAS1_0003"
+                search_res = glob.glob(os.path.join(label_dir, sub_id + "*"))
+                if search_res:
+                    label_file = search_res[0]
+                else:
+                    raise FileNotFoundError(f"无法在 {label_dir} 中找到样本 {name} 对应的标签文件！")
+
+            input_label = sitk.GetArrayFromImage(sitk.ReadImage(label_file))[np.newaxis, np.newaxis, ...]
+            input_label = torch.from_numpy(input_label).to(device).float()   
+            
+            # 🌟 4. 纯粹的基线前向传播（只输入 moving 和 fixed）
+            t = time.time()
+            with torch.no_grad():
+                flow1 = model(input_moving, input_fixed)
+            Runtime_val = time.time() - t
+            
+            warped = STN_img(input_moving, flow1)
+            warp_seg = STN_label(input_label, flow1)
+            warp_seg_np = warp_seg.detach().cpu().numpy().squeeze()
+            fix_seg_np = fixed_label.detach().cpu().numpy().squeeze()
+           
+            # 1. 计算 DSC (%)
+            Dice_val = Dice(warp_seg_np, fix_seg_np)
+            Dice_val_pct = [d * 100 for d in Dice_val]
+            dice_mean = np.mean(Dice_val_pct)
+            
+            # 2. 计算 ASSD
+            assd_res = losses.mutil_ASSD(fixed_label_np[0, 0, ...], warp_seg_np)
+            assd_mean = assd_res[0][3] if len(assd_res[0]) > 3 else assd_res[0][-1]
+            
+            # 3. 计算 HD95
+            hd_res = hd95(warp_seg_np, fixed_label_np[0, 0, ...])
+            hd_mean = hd_res[0][3] if len(hd_res[0]) > 3 else hd_res[0][-1]
+            
+            # 4. 计算 NJD (%)
+            flow = flow1.detach().cpu().permute(0, 2, 3, 4, 1).numpy()
+            NJD_val = NJD(flow)
+            njd_pct = NJD_val * 100
+            
+            print("name = {}, Mean DSC = {:.2f}%, CSF = {:.2f}%, GM = {:.2f}%, WM = {:.2f}%, "
+                  "Mean ASSD = {:.4f}, CSF = {:.4f}, GM = {:.4f}, WM = {:.4f}, "
+                  "Mean HD95 = {:.3f}mm, CSF = {:.3f}, GM = {:.3f}, WM = {:.3f}, "
+                  "NJD = {:.4f}%, Time = {:.4f}s".format(
+                  name, dice_mean, Dice_val_pct[0], Dice_val_pct[1], Dice_val_pct[2],
+                  assd_mean, assd_res[0][0], assd_res[0][1], assd_res[0][2],
+                  hd_mean, hd_res[0][0], hd_res[0][1], hd_res[0][2],
+                  njd_pct, Runtime_val))
+            
+            DSC_all.append(dice_mean)
+            csf.append(Dice_val_pct[0])
+            gm.append(Dice_val_pct[1])
+            wm.append(Dice_val_pct[2])
+            
+            ASSD_all.append(assd_mean)
+            assd_csf.append(assd_res[0][0])
+            assd_gm.append(assd_res[0][1])
+            assd_wm.append(assd_res[0][2])
+            
+            HD95_all.append(hd_mean)
+            hd_csf.append(hd_res[0][0])
+            hd_gm.append(hd_res[0][1])
+            hd_wm.append(hd_res[0][2])
+            
+            jacob.append(njd_pct)
+            Runtime_result.append(Runtime_val)
+            
+            safe_write_excel_append(args.excel_tmp_name, [[current_model, np.mean(DSC_all), np.std(DSC_all)]])
+            
+        final_row = [[
+            current_model,
+            np.mean(DSC_all), np.std(DSC_all),
+            np.mean(csf), np.std(csf), np.mean(gm), np.std(gm), np.mean(wm), np.std(wm),
+            np.mean(ASSD_all), np.std(ASSD_all),
+            np.mean(assd_csf), np.std(assd_csf), np.mean(assd_gm), np.std(assd_gm), np.mean(assd_wm), np.std(assd_wm),
+            np.mean(HD95_all), np.std(HD95_all),
+            np.mean(hd_csf), np.std(hd_csf), np.mean(hd_gm), np.std(hd_gm), np.mean(hd_wm), np.std(hd_wm),
+            np.mean(jacob), np.std(jacob),
+            np.mean(Runtime_result[1:]), np.std(Runtime_result[1:])
+        ]]
+        safe_write_excel_append(args.excel_final_name, final_row)
+        
+        print('\n' + '-'*30 + ' Summary Statistics ' + '-'*30)
+        print('Overall DSC  : {:.2f}% ({:.2f}%)'.format(np.mean(DSC_all), np.std(DSC_all)))
+        print('Overall ASSD : {:.4f} ({:.4f})'.format(np.mean(ASSD_all), np.std(ASSD_all)))
+        print('Overall HD95 : {:.3f}mm ({:.3f}mm)'.format(np.mean(HD95_all), np.std(HD95_all)))
+        print('-'*70)
+        print('DSC (%)  -> CSF: {:.2f} ({:.2f}) | GM: {:.2f} ({:.2f}) | WM: {:.2f} ({:.2f})'.format(
+            np.mean(csf), np.std(csf), np.mean(gm), np.std(gm), np.mean(wm), np.std(wm)))
+        print('ASSD     -> CSF: {:.4f} ({:.4f}) | GM: {:.4f} ({:.4f}) | WM: {:.4f} ({:.4f})'.format(
+            np.mean(assd_csf), np.std(assd_csf), np.mean(assd_gm), np.std(assd_gm), np.mean(assd_wm), np.std(assd_wm)))
+        print('HD95     -> CSF: {:.3f} ({:.3f}) | GM: {:.3f} ({:.3f}) | WM: {:.3f} ({:.3f})'.format(
+            np.mean(hd_csf), np.std(hd_csf), np.mean(hd_gm), np.std(hd_gm), np.mean(hd_wm), np.std(hd_wm)))
+        print('NJD (%)  -> Mean: {:.4f}% ({:.4f}%)'.format(np.mean(jacob), np.std(jacob)))
+        print('Runtime  -> Mean: {:.4f}s ({:.4f}s)'.format(np.mean(Runtime_result[1:]), np.std(Runtime_result[1:])))
+        print('-'*80 + '\n')
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gpu", type=str, help="gpu id", dest="gpu", default='0')
+    # 🌟 对应数据的准确根目录：/dcydata/data/OASIS1/test/
+    parser.add_argument("--data_dir", type=str, help="OASIS1 test dataset root folder", dest="data_dir", default="/dcydata/data/OASIS1/test/")
+    parser.add_argument("--test_result", type=str, help="test_result", dest="test_result", default="img/OASIS1/")
+    parser.add_argument("--excel_tmp_name", type=str, dest="excel_tmp_name", default="OASIS1_Transmatch_tmp.xlsx")
+    parser.add_argument("--excel_final_name", type=str, dest="excel_final_name", default="/dcydata/data/OASIS1/excel/OASIS1_transmatch.xlsx")
+    parser.add_argument("--sim_loss", type=str, dest="sim_loss", default='ncc')
+
+    args = parser.parse_args()
+    
+    # 🌟 指向基线训练模型存放目录：/dcydata/TransMatch_TMI-main/model/OASIS1_TransMatch_jixain/
+    model_dir = '/dcydata/TransMatch_TMI-main/model/OASIS1_TransMatch_jixain/'
+    get_models = glob.glob(model_dir + '150.pth')
+    if len(get_models) == 0:
+        get_models = glob.glob(model_dir + '*.pth')
+    test(get_models, args)
